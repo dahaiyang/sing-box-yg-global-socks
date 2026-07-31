@@ -1,0 +1,7 @@
+sb.sh
+sb.sh.orig
+sb.sh.upstream
+samples/*.working
+*.bak.*
+.DS_Store
+.env
