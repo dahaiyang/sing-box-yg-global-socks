@@ -1,7 +1,8 @@
-v26.4.11-global-socks.1
+v26.4.11-global-socks.2
 
 更新内容：
 - fork: 修复 Psiphon/WARP-s5 启用后节点仍走 VPS IP
 - 新增 ensure_global_socks_exit（route.final→socks）
 - Psiphon 成功/内核切换后自动应用；菜单增加「仅启用全局落地」
+- 修复补丁重排 json 导致分流/端口/证书菜单失效的问题；停止 Socks5 后自动恢复直连
 - 附 scripts/apply_global_socks_exit.sh 可独立修复现网

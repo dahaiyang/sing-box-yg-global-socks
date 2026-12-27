@@ -8,86 +8,61 @@ import re
 import sys
 from pathlib import Path
 
-HELPER = r'''
+HELPER_TEMPLATE = r'''
 # ===== global-socks-exit patch (fork) begin =====
 # Upstream starts sbwpph socks but leaves route on direct (VPS IP).
-# We set route.final -> socks after Psiphon/WARP-s5 succeeds and after core switch.
+# We point route.final at socks after Psiphon/WARP-s5 succeeds and after core
+# switch, and back at direct when sbwpph is stopped.
+# Embedded from scripts/apply_global_socks_exit.py by scripts/patch_sb_sh.py.
+global_socks_edit(){
+python3 - --config /etc/s-box/sb.json --templates "$@" <<'PY'
+@APPLY_SCRIPT@PY
+}
 ensure_global_socks_exit(){
-local cfg="/etc/s-box/sb.json"
-[[ -f $cfg ]] || return 0
+[[ -f /etc/s-box/sb.json ]] || return 0
 pgrep -f '[s]bwpph' >/dev/null 2>&1 || {
   yellow "global-socks: sbwpph 未运行，跳过（请先启用 WARP-plus/Psiphon）"
   return 0
 }
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-def pick(cfg):
-    tags = [o.get("tag") for o in (cfg.get("outbounds") or [])]
-    for c in ("socks-IPv4-out", "socks-out"):
-        if c in tags:
-            return c
-    return None
-
-def yg(v):
-    return v == "yg_kkk" or v == ["yg_kkk"]
-
-def fix(path: Path):
-    if not path.is_file():
-        return
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    tag = pick(cfg)
-    if not tag:
-        print(f"[global-socks] skip {path}: no socks outbound")
-        return
-    route = cfg.setdefault("route", {})
-    kept = []
-    had_sniff = False
-    for r in list(route.get("rules") or []):
-        if not isinstance(r, dict):
-            continue
-        act = r.get("action")
-        if act == "sniff":
-            if not had_sniff:
-                kept.append({"action": "sniff"})
-                had_sniff = True
-            continue
-        if act == "resolve" and yg(r.get("domain_suffix")):
-            continue
-        net = r.get("network")
-        if r.get("outbound") == "direct" and net in ("udp,tcp", "tcp,udp", ["tcp", "udp"], ["udp", "tcp"]):
-            continue
-        if r.get("outbound") in ("socks-out", "socks-IPv4-out", "socks-IPv6-out"):
-            continue
-        if yg(r.get("domain_suffix")):
-            continue
-        if r.get("outbound") == "block" or act in ("reject", "hijack-dns"):
-            kept.append(r)
-            continue
-        kept.append(r)
-    route["rules"] = kept
-    route["final"] = tag
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[global-socks] {path}: final -> {tag}")
-
-root = Path("/etc/s-box")
-fix(root / "sb.json")
-for name in ("sb10.json", "sb11.json"):
-    fix(root / name)
-PY
-if [[ -x /etc/s-box/sing-box ]]; then
-  if /etc/s-box/sing-box check -c /etc/s-box/sb.json >/dev/null 2>&1; then
-    systemctl restart sing-box 2>/dev/null || true
-    green "已启用全局 Socks 落地（route.final → Psiphon/WARP socks）。换国家只需重开多地区Psiphon。"
-  else
-    red "global-socks: sing-box check 失败，未重启"
-    /etc/s-box/sing-box check -c /etc/s-box/sb.json 2>&1 | head -20
-  fi
+if ! global_socks_edit; then
+  red "global-socks: 修改配置失败，未重启"
+  return 1
 fi
+if ! /etc/s-box/sing-box check -c /etc/s-box/sb.json >/dev/null 2>&1; then
+  red "global-socks: sing-box check 失败，已撤销，未重启"
+  /etc/s-box/sing-box check -c /etc/s-box/sb.json 2>&1 | head -20
+  global_socks_edit --restore
+  return 1
+fi
+if restartsb >/dev/null 2>&1; then
+  green "已启用全局 Socks 落地（route.final → Psiphon/WARP socks）。换国家只需重开多地区Psiphon。"
+else
+  red "global-socks: 配置已修改，但 sing-box 重启失败，请查看日志"
+  return 1
+fi
+}
+# Socks is gone: without this every node would keep dialing a dead local port.
+restore_direct_exit(){
+[[ -f /etc/s-box/sb.json ]] || return 0
+local before after
+before=$(cksum < /etc/s-box/sb.json)
+global_socks_edit --restore || red "global-socks: 恢复直连出口失败，请检查 /etc/s-box/sb.json"
+after=$(cksum < /etc/s-box/sb.json)
+if [[ "$before" != "$after" ]]; then
+  restartsb >/dev/null 2>&1 && yellow "global-socks: Socks 已停止，节点出口已恢复为 VPS 直连" || red "global-socks: sing-box 重启失败，请查看日志"
+fi
+return 0
 }
 # ===== global-socks-exit patch (fork) end =====
 '''
+
+APPLY_SCRIPT = Path(__file__).resolve().parent / "apply_global_socks_exit.py"
+
+
+def build_helper() -> str:
+    return HELPER_TEMPLATE.replace(
+        "@APPLY_SCRIPT@", APPLY_SCRIPT.read_text(encoding="utf-8")
+    )
 
 
 def patch(text: str) -> str:
@@ -107,12 +82,20 @@ def patch(text: str) -> str:
     needle = "inssbwpph(){"
     if needle not in text:
         raise SystemExit("inssbwpph not found")
-    text = text.replace(needle, HELPER + "\n" + needle, 1)
+    text = text.replace(needle, build_helper() + "\n" + needle, 1)
 
     success = 'green "WARP-plus-Socks5的IP获取成功，可进行Socks5代理分流"'
     if success not in text:
         raise SystemExit("success banner not found")
     text = text.replace(success + "\nfi", success + "\nensure_global_socks_exit\nfi")
+
+    # stopping sbwpph (menu 3, or a failed start) must give nodes direct back
+    stop_tail = "rm -rf /etc/local.d/alpinews5.start\n}"
+    if text.count(stop_tail) != 1:
+        raise SystemExit("sbwpph unins() trailer not found")
+    text = text.replace(
+        stop_tail, "rm -rf /etc/local.d/alpinews5.start\nrestore_direct_exit\n}"
+    )
 
     # kernel switch success line
     old_k = None

@@ -24,7 +24,7 @@ curl -4 --socks5-hostname 127.0.0.1:40000 https://ipinfo.io
 
 `inssbwpph` 成功后只提示「可进行 Socks5 代理分流」，**并不会**修改 `route` 让入站节点默认走 socks。
 
-### 2. 占位分流规则不可达
+### 2. 占位分流规则不匹配任何流量
 
 1.10 模板常见形态：
 
@@ -32,11 +32,11 @@ curl -4 --socks5-hostname 127.0.0.1:40000 https://ipinfo.io
 {
   "outbound": "socks-IPv4-out",
   "domain_suffix": ["yg_kkk"],
-  "geosite": ["geolocation-!cn"]
+  "geosite": ["yg_kkk"]
 }
 ```
 
-sing-box 同一 rule 内条件为 **AND**：真实域名不会匹配后缀 `yg_kkk`，整条作废。
+`yg_kkk` 只是占位值，不匹配任何真实域名，因此默认没有流量走 socks。同一 rule 内 `domain_suffix` 与 `geosite` 是 **OR** 关系（见 sing-box 文档 default rule 匹配逻辑）：只填其中一项、另一项仍为 `yg_kkk` 的规则有效，补丁不得删除。
 
 ### 3. geosite 依赖不完整
 
@@ -59,11 +59,16 @@ sing-box 同一 rule 内条件为 **AND**：真实域名不会匹配后缀 `yg_k
 ```json
 {
   "route": {
-    "rules": [{ "action": "sniff" }],
-    "final": "socks-out"
+    "final": "socks-out",
+    "rules": [
+      { "action": "sniff" },
+      { "outbound": "socks-out", "network": "udp,tcp" }
+    ]
   }
 }
 ```
+
+（示意，省略了保留的占位/分流规则。实际修改不改变文件行号与规则顺序，否则 `sb.sh` 中按行号执行的 `sed` 会失效。）
 
 1.10 系列则 `final: "socks-IPv4-out"`（该 tag 为 `direct` + `detour: socks-out`）。
 
@@ -73,3 +78,4 @@ sing-box 同一 rule 内条件为 **AND**：真实域名不会匹配后缀 `yg_k
 2. `journalctl -u sing-box` 客户端访问应出现 `outbound/socks[socks-out]`  
 3. 切换内核后重复 1–2  
 4. 更换 `--country US` 后 socks 与节点出口同为 US，无需再改 final  
+5. 菜单 3 停止 socks 后，`route.final` 应为 `direct`，节点出口恢复为 VPS IP  

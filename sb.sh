@@ -4152,80 +4152,231 @@ fi
 
 # ===== global-socks-exit patch (fork) begin =====
 # Upstream starts sbwpph socks but leaves route on direct (VPS IP).
-# We set route.final -> socks after Psiphon/WARP-s5 succeeds and after core switch.
+# We point route.final at socks after Psiphon/WARP-s5 succeeds and after core
+# switch, and back at direct when sbwpph is stopped.
+# Embedded from scripts/apply_global_socks_exit.py by scripts/patch_sb_sh.py.
+global_socks_edit(){
+python3 - --config /etc/s-box/sb.json --templates "$@" <<'PY'
+#!/usr/bin/env python3
+"""Force sing-box-yg node traffic to exit via local WARP/Psiphon socks.
+
+Why: yonggekkk/sing-box-yg starts sbwpph (optional --country XX) on 127.0.0.1:40000
+but its catch-all rule sends everything to direct, so the exit IP stays the VPS.
+
+This points route.final and the catch-all rule at socks-IPv4-out (1.10 template)
+or socks-out (1.11+). --restore points them back at direct.
+
+The edit is done on the text, never by re-serializing the JSON: sb.sh changes
+ports, certs, WARP keys and split-routing domains with `sed -i "<line>s/..."`
+and reads route.rules[1..6] by index, so line and rule positions must not move.
+
+Note: patch_sb_sh.py embeds this file in sb.sh; re-run it after editing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+SOCKS_TAGS = ("socks-IPv4-out", "socks-out")
+# Line of the wireguard "reserved" key that sb.sh relies on (1.10 / 1.11+).
+RESERVED_LINES = (165, 142)
+
+
+class ConfigError(Exception):
+    pass
+
+
+def pick_socks_tag(cfg: dict[str, Any]) -> str | None:
+    tags = [o.get("tag") for o in (cfg.get("outbounds") or [])]
+    for cand in SOCKS_TAGS:
+        if cand in tags:
+            return cand
+    return None
+
+
+def _is_catch_all(rule: Any, outbounds: tuple[str, ...]) -> bool:
+    """True for a rule matching all tcp+udp with no other condition."""
+    if not isinstance(rule, dict) or rule.get("outbound") not in outbounds:
+        return False
+    if set(rule) - {"outbound", "network", "action"}:
+        return False
+    net = rule.get("network")
+    parts = net.split(",") if isinstance(net, str) else net
+    return isinstance(parts, list) and sorted(parts) == ["tcp", "udp"]
+
+
+def _route_span(text: str, route: dict[str, Any]) -> tuple[int, int]:
+    for m in re.finditer(r'"route"\s*:\s*(?=\{)', text):
+        value, end = json.JSONDecoder().raw_decode(text, m.end())
+        if value == route:
+            return m.end(), end
+    raise ConfigError("route object not found")
+
+
+def fix_text(text: str, restore: bool = False) -> tuple[str, str]:
+    """Return (new text, resulting final tag) with the line layout unchanged."""
+    cfg = json.loads(text)
+    route = cfg.get("route")
+    if not isinstance(route, dict):
+        raise ConfigError("no route object in config")
+    if restore:
+        old_tags, tag = SOCKS_TAGS, "direct"
+        if tag not in [o.get("tag") for o in (cfg.get("outbounds") or [])]:
+            raise ConfigError("no direct outbound in config")
+        set_final = route.get("final") in SOCKS_TAGS
+    else:
+        old_tags, tag = ("direct",), pick_socks_tag(cfg)
+        if not tag:
+            raise ConfigError("no socks-out / socks-IPv4-out outbound in config")
+        set_final = route.get("final") != tag
+
+    expected = copy.deepcopy(cfg)
+    for rule in expected["route"].get("rules") or []:
+        if _is_catch_all(rule, old_tags):
+            rule["outbound"] = tag
+    if set_final:
+        expected["route"]["final"] = tag
+
+    def retarget(m: re.Match[str]) -> str:
+        try:
+            rule = json.loads(m.group(0))
+        except ValueError:
+            return m.group(0)
+        if not _is_catch_all(rule, old_tags):
+            return m.group(0)
+        return re.sub(r'("outbound"\s*:\s*)"[^"]*"', rf'\g<1>"{tag}"', m.group(0))
+
+    start, end = _route_span(text, route)
+    body = re.sub(r"\{[^{}]*\}", retarget, text[start + 1 : end - 1])
+    if set_final:
+        if "final" in route:
+            body = re.sub(r'("final"\s*:\s*)"[^"]*"', rf'\g<1>"{tag}"', body, count=1)
+        else:
+            body = f'"final": "{tag}"' + ("," if route else "") + body
+    new_text = text[: start + 1] + body + text[end - 1 :]
+
+    if json.loads(new_text) != expected:
+        raise ConfigError("unsupported route layout; file left unchanged")
+    return new_text, expected["route"].get("final", "(unset)")
+
+
+def layout_ok(text: str) -> bool:
+    lines = text.splitlines()
+    return any(len(lines) >= n and '"reserved"' in lines[n - 1] for n in RESERVED_LINES)
+
+
+def fix_file(path: Path, dry_run: bool = False, restore: bool = False) -> str:
+    text = path.read_text(encoding="utf-8")
+    new_text, final = fix_text(text, restore=restore)
+    if not dry_run and new_text != text:
+        path.write_text(new_text, encoding="utf-8")
+    if not layout_ok(text):
+        print(
+            f"WARN: {path}: line layout differs from the sb.sh template (an older "
+            "version of this fix reformatted it?); sb menu edits of ports, certs, "
+            "WARP or split routing may be ignored or corrupt the file. Restore a "
+            "backup made before that, or reinstall via sb.",
+            file=sys.stderr,
+        )
+    return final
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Route sing-box-yg traffic via local socks")
+    ap.add_argument(
+        "--config",
+        default="/etc/s-box/sb.json",
+        help="active sing-box config (default: /etc/s-box/sb.json)",
+    )
+    ap.add_argument(
+        "--also",
+        action="append",
+        default=[],
+        help="extra template configs to keep in sync (repeatable)",
+    )
+    ap.add_argument(
+        "--templates",
+        action="store_true",
+        help="also patch sb10.json and sb11.json next to --config if present",
+    )
+    ap.add_argument(
+        "--restore",
+        action="store_true",
+        help="undo: send traffic back to direct (use when socks is stopped)",
+    )
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    main_cfg = Path(args.config).expanduser()
+    if not main_cfg.is_file():
+        print(f"ERROR: missing {main_cfg}", file=sys.stderr)
+        return 1
+    paths = [main_cfg]
+    if args.templates:
+        paths.extend([main_cfg.parent / "sb10.json", main_cfg.parent / "sb11.json"])
+    paths.extend(Path(extra).expanduser() for extra in args.also)
+
+    failed = False
+    seen: set[Path] = set()
+    for path in paths:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        try:
+            final = fix_file(path, dry_run=args.dry_run, restore=args.restore)
+        except (ConfigError, ValueError, OSError) as exc:
+            print(f"ERROR: {path}: {exc}", file=sys.stderr)
+            failed = True
+            continue
+        print(f"{'[dry-run] ' if args.dry_run else ''}{path}: final -> {final}")
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PY
+}
 ensure_global_socks_exit(){
-local cfg="/etc/s-box/sb.json"
-[[ -f $cfg ]] || return 0
+[[ -f /etc/s-box/sb.json ]] || return 0
 pgrep -f '[s]bwpph' >/dev/null 2>&1 || {
   yellow "global-socks: sbwpph 未运行，跳过（请先启用 WARP-plus/Psiphon）"
   return 0
 }
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-def pick(cfg):
-    tags = [o.get("tag") for o in (cfg.get("outbounds") or [])]
-    for c in ("socks-IPv4-out", "socks-out"):
-        if c in tags:
-            return c
-    return None
-
-def yg(v):
-    return v == "yg_kkk" or v == ["yg_kkk"]
-
-def fix(path: Path):
-    if not path.is_file():
-        return
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    tag = pick(cfg)
-    if not tag:
-        print(f"[global-socks] skip {path}: no socks outbound")
-        return
-    route = cfg.setdefault("route", {})
-    kept = []
-    had_sniff = False
-    for r in list(route.get("rules") or []):
-        if not isinstance(r, dict):
-            continue
-        act = r.get("action")
-        if act == "sniff":
-            if not had_sniff:
-                kept.append({"action": "sniff"})
-                had_sniff = True
-            continue
-        if act == "resolve" and yg(r.get("domain_suffix")):
-            continue
-        net = r.get("network")
-        if r.get("outbound") == "direct" and net in ("udp,tcp", "tcp,udp", ["tcp", "udp"], ["udp", "tcp"]):
-            continue
-        if r.get("outbound") in ("socks-out", "socks-IPv4-out", "socks-IPv6-out"):
-            continue
-        if yg(r.get("domain_suffix")):
-            continue
-        if r.get("outbound") == "block" or act in ("reject", "hijack-dns"):
-            kept.append(r)
-            continue
-        kept.append(r)
-    route["rules"] = kept
-    route["final"] = tag
-    path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"[global-socks] {path}: final -> {tag}")
-
-root = Path("/etc/s-box")
-fix(root / "sb.json")
-for name in ("sb10.json", "sb11.json"):
-    fix(root / name)
-PY
-if [[ -x /etc/s-box/sing-box ]]; then
-  if /etc/s-box/sing-box check -c /etc/s-box/sb.json >/dev/null 2>&1; then
-    systemctl restart sing-box 2>/dev/null || true
-    green "已启用全局 Socks 落地（route.final → Psiphon/WARP socks）。换国家只需重开多地区Psiphon。"
-  else
-    red "global-socks: sing-box check 失败，未重启"
-    /etc/s-box/sing-box check -c /etc/s-box/sb.json 2>&1 | head -20
-  fi
+if ! global_socks_edit; then
+  red "global-socks: 修改配置失败，未重启"
+  return 1
 fi
+if ! /etc/s-box/sing-box check -c /etc/s-box/sb.json >/dev/null 2>&1; then
+  red "global-socks: sing-box check 失败，已撤销，未重启"
+  /etc/s-box/sing-box check -c /etc/s-box/sb.json 2>&1 | head -20
+  global_socks_edit --restore
+  return 1
+fi
+if restartsb >/dev/null 2>&1; then
+  green "已启用全局 Socks 落地（route.final → Psiphon/WARP socks）。换国家只需重开多地区Psiphon。"
+else
+  red "global-socks: 配置已修改，但 sing-box 重启失败，请查看日志"
+  return 1
+fi
+}
+# Socks is gone: without this every node would keep dialing a dead local port.
+restore_direct_exit(){
+[[ -f /etc/s-box/sb.json ]] || return 0
+local before after
+before=$(cksum < /etc/s-box/sb.json)
+global_socks_edit --restore || red "global-socks: 恢复直连出口失败，请检查 /etc/s-box/sb.json"
+after=$(cksum < /etc/s-box/sb.json)
+if [[ "$before" != "$after" ]]; then
+  restartsb >/dev/null 2>&1 && yellow "global-socks: Socks 已停止，节点出口已恢复为 VPS 直连" || red "global-socks: sing-box 重启失败，请查看日志"
+fi
+return 0
 }
 # ===== global-socks-exit patch (fork) end =====
 
@@ -4277,6 +4428,7 @@ sed -i '/sbwpph/d' /tmp/crontab.tmp
 crontab /tmp/crontab.tmp >/dev/null 2>&1
 rm /tmp/crontab.tmp
 rm -rf /etc/local.d/alpinews5.start
+restore_direct_exit
 }
 aplws5(){
 if command -v apk >/dev/null 2>&1; then
